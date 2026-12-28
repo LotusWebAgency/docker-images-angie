@@ -1,6 +1,6 @@
 #!/bin/sh
-# Container healthcheck: the master is alive and — when the Docker socket is
-# mounted — service discovery can still reach it.
+# Container healthcheck: the master is alive, the workers answer and — when the
+# Docker socket is mounted — service discovery can still reach it.
 #
 # The socket probe is the reason this script exists. When dockerd restarts it
 # recreates /var/run/docker.sock; a container that bind-mounts the socket as a
@@ -21,6 +21,17 @@ fail() { printf '[healthcheck] %s\n' "$*" >&2; exit 1; }
 # /proc, not `kill -0`: a root probe without CAP_KILL (--cap-drop ALL) gets EPERM on a master
 # that dropped to the angie user (ANGIE_DROP_MASTER=true), and would report it dead.
 [ -d "/proc/$(cat "$PIDFILE")" ] || fail "master process is not running"
+
+# ── Workers ─────────────────────────────────────────────────────
+# The master can be alive with every worker frozen. The shipped angie.conf listens on this unix
+# socket, so an answer proves a worker is serving; any status will do. With your own angie.conf
+# there is no such socket and the check is skipped.
+HEALTH_SOCKET=/run/angie-health.sock
+if [ -S "$HEALTH_SOCKET" ]; then
+  curl -s -o /dev/null --max-time "${ANGIE_HEALTHCHECK_TIMEOUT:-2}" \
+       --unix-socket "$HEALTH_SOCKET" http://localhost/ 2>/dev/null \
+    || fail "the workers do not answer on $HEALTH_SOCKET"
+fi
 
 # ── Docker socket reachability ──────────────────────────────────
 # Skipped when the socket isn't mounted (plain reverse-proxy duty, no

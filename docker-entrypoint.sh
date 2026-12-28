@@ -17,15 +17,19 @@ esac
 
 warn() { printf '[entrypoint] %s\n' "$*" >&2; }
 
-# Dead means missing or refusing the connection (curl exit 7). A timeout is a slow or busy daemon,
-# and any other code means we got in and only the HTTP conversation went sideways, which is proof
-# enough of life for a socket that may not be Docker's.
-socket_alive() {
-  [ -e "$SOCKET" ] || return 1
+# Prints what the socket does: `dead` (refused or missing), `slow` (no answer in time) or `alive`.
+# A connect this user is not permitted to make says nothing about the daemon, and any other failure
+# means we got in and only the HTTP conversation went sideways (the socket may not be Docker's), so
+# both are `alive`. curl exits 7 for every failed connect; only its trace tells them apart.
+socket_state() {
   rc=0
-  curl -s -o /dev/null --max-time "${ANGIE_SOCKET_TIMEOUT:-2}" \
-       --unix-socket "$SOCKET" http://localhost/_ping 2>/dev/null || rc=$?
-  [ "$rc" != 7 ]
+  trace="$(curl -sSv -o /dev/null --max-time "${ANGIE_SOCKET_TIMEOUT:-2}" \
+                --unix-socket "$SOCKET" http://localhost/_ping 2>&1)" || rc=$?
+  case "$rc" in
+    28) echo slow ;;
+    7)  case "$trace" in *'Permission denied'*) echo alive ;; *) echo dead ;; esac ;;
+    *)  echo alive ;;
+  esac
 }
 
 # ── worker_processes ────────────────────────────────────────────
@@ -180,7 +184,8 @@ socket_watchdog() {
     [ ! -e "$SOCKET" ] || seen=1
     [ "$seen" = 1 ] || continue
 
-    if socket_alive; then
+    # A slow daemon is busy, not gone: stopping would take a working site down.
+    if [ "$(socket_state)" != dead ]; then
       failures=0
       continue
     fi
@@ -200,6 +205,32 @@ socket_watchdog() {
 # deploy, contents don't.
 config_fingerprint() {
   find "$1" -type f -exec md5sum {} + 2>/dev/null | sort | md5sum
+}
+
+# The master's children that carry its command name, which leaves out the watchdogs: its workers
+# and cache processes.
+master_children() {
+  comm="$(cat "/proc/$1/comm" 2>/dev/null)" || return 0
+  cat /proc/[0-9]*/stat 2>/dev/null |
+    awk -v master="$1" -v comm="($comm)" \
+      '$2 == comm { pid = $1; sub(/^.*\) /, ""); if ($2 == master) printf "%s ", pid }'
+}
+
+# `angie -s reload` only sends a signal: the master can still reject the config (a port in use) and
+# keep the old workers. The reload happened once the master has a child it did not have before.
+reload_angie() {
+  master="$(cat /run/angie.pid 2>/dev/null || true)"
+  before=" $(master_children "$master")"
+  as_master angie -s reload 2>/dev/null || return 1
+  # Nothing to compare with when your angie.conf keeps its pid file elsewhere.
+  [ "$before" != " " ] || return 0
+  for _ in $(seq 1 10); do
+    sleep 1
+    for pid in $(master_children "$master"); do
+      case "$before" in *" $pid "*) ;; *) return 0 ;; esac
+    done
+  done
+  return 1
 }
 
 # Reload on config change, but only after the config parses. A failed parse is
@@ -224,11 +255,16 @@ config_watchdog() {
       continue
     fi
 
-    # A reload while the Docker socket is dead drops the discovered upstreams, and discovery
-    # cannot refill them: the running config is worth more than the new one.
-    if [ "$socket_seen" = 1 ] && ! socket_alive; then
-      [ "$held" = 1 ] || warn "config changed but the Docker socket is dead — NOT reloading until it answers"
-      held=1
+    # A reload while the Docker socket is dead or hung drops the discovered upstreams, and discovery
+    # cannot refill them: the running config is worth more than the new one. Said at once, then
+    # every 32 checks, so a daemon that stays hung does not go unnoticed.
+    state=alive
+    [ "$socket_seen" = 0 ] || state="$(socket_state)"
+    if [ "$state" != alive ]; then
+      [ $((held % 32)) != 0 ] ||
+        warn "config changed but the Docker socket is $state — NOT reloading until it answers" \
+             "($held checks held so far): $SOCKET"
+      held=$((held + 1))
       continue
     fi
     held=0
@@ -245,8 +281,8 @@ config_watchdog() {
     # are handed to that user at start, so the test writes straight to them.
     if ! as_master angie -t; then
       warn "config changed but failed to parse — NOT reloading, will retry (the error is above)"
-    elif ! as_master angie -s reload 2>/dev/null; then
-      warn "config changed and parses, but reload failed — will retry"
+    elif ! reload_angie; then
+      warn "config changed and parses, but the master did not take it — will retry"
     else
       last="$current" failed=''
       warn "config changed — reloaded"
@@ -258,11 +294,6 @@ config_watchdog() {
 }
 
 if is_server_start "$@"; then
-  # The healthcheck listener's socket (angie.conf). A master that was killed leaves it behind, and
-  # bind() then fails on the next start. Without CAP_DAC_OVERRIDE only its owner may remove it.
-  rm -f /run/angie-health.sock 2>/dev/null || as_master rm -f /run/angie-health.sock \
-    || warn "could not remove a stale /run/angie-health.sock"
-
   if [ "${ANGIE_SOCKET_WATCH:-}" = "true" ]; then
     socket_watchdog &
   fi
@@ -271,20 +302,38 @@ if is_server_start "$@"; then
   fi
 fi
 
-# May Angie take ownership of /run? Yes when it is the container's own directory, or a tmpfs made
-# for this container; never when it comes from outside (a bind-mounted host /var/run, a volume): a
-# chown there changes the host's directory. The host's /run is a tmpfs too, so a tmpfs counts as
-# the container's own only while it holds nothing but directories, Angie's files and what Docker
-# mounted into it.
+# The healthcheck's listener, which angie.conf includes from /run. A master that was killed leaves
+# the socket behind and bind() would fail on it, so it is removed on every start; the listener is
+# written here, not baked in, so that a container started around this script has none to trip over.
+# The file is removed first, not written through: /run may belong to $USER_NAME, and root must not
+# follow a link left there. Without CAP_DAC_OVERRIDE only the owner of /run may remove or write
+# there, hence as_master.
+health_listener() {
+  socket=/run/angie-health.sock
+  file=/run/angie-health.conf
+  if ! { rm -f "$socket" "$file" 2>/dev/null || as_master rm -f "$socket" "$file" 2>/dev/null; }; then
+    warn "cannot remove a stale $socket: the healthcheck will not see frozen workers"
+    return 0
+  fi
+  conf="server { listen unix:$socket; access_log off; location / { return 200; } }"
+  ( printf '%s\n' "$conf" > "$file" ) 2>/dev/null ||
+    as_master sh -c 'printf "%s\n" "$1" > "$2"' sh "$conf" "$file" 2>/dev/null ||
+    warn "cannot write $file: the healthcheck will not see frozen workers"
+}
+
+# May Angie take ownership of /run? Yes when it is the container's own directory, or a tmpfs or a
+# Docker volume with nothing in it; never when it is a bind mount (a host /var/run): a chown there
+# changes the host's directory. The host's /run is a tmpfs too, so "nothing in it" means nothing
+# but directories, Angie's files and what Docker mounted into it.
 run_is_ours() {
   mounted="$(awk '$5 == "/run" { m = $4; for (i = 7; i < NF; i++) if ($i == "-") { m = m " " $(i + 1); break } }
     END { print m }' /proc/self/mountinfo)"
   case "$mounted" in
-    '')        return 0 ;;
-    '/ tmpfs') ;;
-    *)         return 1 ;;
+    '')                               return 0 ;;
+    '/ tmpfs' | */volumes/*/_data\ *) ;;
+    *)                                return 1 ;;
   esac
-  ! find /run -xdev ! -type d ! -name angie.pid ! -name angie.lock ! -name angie-health.sock 2>/dev/null |
+  ! find /run -xdev ! -type d ! -name angie.pid ! -name angie.lock ! -name 'angie-health.*' 2>/dev/null |
     while IFS= read -r f; do
       awk -v f="$f" '$5 == f { found = 1 } END { exit !found }' /proc/self/mountinfo || printf '%s\n' "$f"
     done | grep -q .
@@ -304,6 +353,7 @@ if [ "${ANGIE_DROP_MASTER:-}" = "true" ] && [ "$USER_NAME" != "root" ]; then
   # `user:` already made the process non-root: there is nothing to hand over or to drop.
   if [ "$(id -u)" != 0 ]; then
     warn "already running as uid $(id -u); ANGIE_DROP_MASTER has no privilege to drop"
+    health_listener
     exec setpriv --inh-caps=-all --no-new-privs -- "$@"
   fi
 
@@ -322,9 +372,12 @@ if [ "${ANGIE_DROP_MASTER:-}" = "true" ] && [ "$USER_NAME" != "root" ]; then
       || warn "could not chown fd $fd to '$USER_NAME'; Angie may fail to open its logs"
   done
   if run_is_ours; then
+    health_listener
     chown "$USER_NAME" /run 2>/dev/null \
       || warn "could not chown /run to '$USER_NAME'; Angie may fail to write its pid file"
-  elif ! as_master test -w /run; then
+  elif as_master test -w /run; then
+    health_listener
+  else
     warn "/run is mounted from outside the container (the host's /var/run?): not changing its owner," \
          "and '$USER_NAME' cannot write there, so ANGIE_DROP_MASTER cannot start. Mount the host's" \
          "/var/run at /host/run:ro with FILE_FOR_GROUP=/host/run/docker.sock, or use a tmpfs on /run."
@@ -347,4 +400,5 @@ if [ "${ANGIE_DROP_MASTER:-}" = "true" ] && [ "$USER_NAME" != "root" ]; then
                --inh-caps=-all --no-new-privs -- "$@"
 fi
 
+health_listener
 exec "$@"

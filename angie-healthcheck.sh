@@ -23,9 +23,9 @@ fail() { printf '[healthcheck] %s\n' "$*" >&2; exit 1; }
 [ -d "/proc/$(cat "$PIDFILE")" ] || fail "master process is not running"
 
 # ── Workers ─────────────────────────────────────────────────────
-# The master can be alive with every worker frozen. The shipped angie.conf listens on this unix
-# socket, so an answer proves a worker is serving; any status will do. With your own angie.conf
-# there is no such socket and the check is skipped.
+# The master can be alive with every worker frozen. The entrypoint and the shipped angie.conf set up
+# a listener on this unix socket, so an answer proves a worker is serving; any status will do. With
+# your own angie.conf, or without the entrypoint, there is no socket and the check is skipped.
 HEALTH_SOCKET=/run/angie-health.sock
 if [ -S "$HEALTH_SOCKET" ]; then
   curl -s -o /dev/null --max-time "${ANGIE_HEALTHCHECK_TIMEOUT:-2}" \

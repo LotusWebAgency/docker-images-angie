@@ -5,9 +5,11 @@
 #
 # IMAGE is required: the image is built by CI, or on the build host, never here.
 # TESTS=smoke runs the subset that CI repeats for arm64 under QEMU: image contents, module
-# loading, a reverse-proxy round trip, compression, cache purge and the read-only / cap-drop
-# runs. TESTS=full (default) adds the parity floor, docker.sock group alignment and the workers'
-# access to a real unix socket, healthcheck variants, rootless mode and the two watchdogs.
+# loading, a reverse-proxy round trip, forwarded headers, compression, cache purge, TLS and the
+# read-only / cap-drop runs. TESTS=full (default) adds the parity floor, docker.sock group alignment
+# and the workers' access to a real unix socket, healthcheck variants, rootless mode, the two
+# watchdogs and the sample vhosts in examples/ (with docker_endpoint discovery through a filtering
+# socket proxy, so it needs /var/run/docker.sock on the Docker host).
 set -euo pipefail
 
 IMAGE="${IMAGE:?set IMAGE to the image under test}"
@@ -15,12 +17,18 @@ TESTS="${TESTS:-full}"
 case "$TESTS" in full|smoke) ;; *) echo "TESTS must be full or smoke, got $TESTS" >&2; exit 2 ;; esac
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UPSTREAM_IMAGE=busybox:1.38
+PROXY_IMAGE=ghcr.io/tecnativa/docker-socket-proxy:3.4@sha256:4b1720d61e834edd1045a6ea10ed1695d86a61b9e84ea4a4fd07069298cc8fd2
 NETWORK="lwa-angie-test-net-$$"
 UPSTREAM="lwa-angie-test-upstream-$$"
 FIXTURE="lwa-angie-test-fixture-$$"
 CONTAINER="lwa-angie-test-$$"
 SOCKSRV="lwa-angie-test-socksrv-$$"
 SOCKVOL="lwa-angie-test-sock-$$"
+RUNHOLD="lwa-angie-test-runhold-$$"
+RUNVOL="lwa-angie-test-run-$$"
+SOCKPROXY="lwa-angie-test-sockproxy-$$"
+BACKEND="lwa-angie-test-backend-$$"
+APP="lwaapp$$"
 LABELS=(--label claude.adhoc=1)
 
 pass=0; fail=0
@@ -30,8 +38,8 @@ info() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 tmp="$(mktemp -d)"
 cleanup() {
-  docker rm -f "$CONTAINER" "$SOCKSRV" "$UPSTREAM" >/dev/null 2>&1 || true
-  docker volume rm "$SOCKVOL" >/dev/null 2>&1 || true
+  docker rm -fv "$CONTAINER" "$SOCKSRV" "$UPSTREAM" "$RUNHOLD" "$SOCKPROXY" "$BACKEND" >/dev/null 2>&1 || true
+  docker volume rm "$SOCKVOL" "$RUNVOL" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
   docker rmi -f "$FIXTURE" >/dev/null 2>&1 || true
   rm -rf "$tmp"
@@ -194,8 +202,29 @@ server {
 
     location = /ping { return 200 "pong\n"; }
 
+    # Forwarded headers, as an upstream sees them (the echo server below).
+    location = /xff { proxy_pass http://127.0.0.1:8081; }
+    location = /xff-own-headers {
+        proxy_set_header X-Extra 1;
+        include snippets/proxy-headers.conf;
+        proxy_pass http://127.0.0.1:8081;
+    }
+    location = /xff-behind-lb {
+        set_real_ip_from 0.0.0.0/0;
+        real_ip_header X-Forwarded-For;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # mime.types as shipped, no override.
+    location /types/ { alias /srv/static/; }
+
     # A worker reaching a unix socket: the stand-in for docker_endpoint discovery.
     location = /viasock { proxy_pass http://unix:/var/run/dock/docker.sock:/ping; }
+}
+
+server {
+    listen 8081;
+    location / { return 200 "xff=\$http_x_forwarded_for conn=\$http_connection\n"; }
 }
 
 # TLS with the shipped ssl_* settings (ciphers, curves, session cache), HTTP/2 on top.
@@ -216,7 +245,8 @@ cat > "$tmp/Dockerfile" <<DOCKERFILE
 FROM --platform=\$BUILDPLATFORM $(cat "$HERE/kit/wolfi-base.digest") AS compress
 RUN apk add --no-cache brotli zstd openssl
 RUN mkdir /static && head -c 2048 /dev/zero | tr '\0' 'b' > /static/app.js \
-    && brotli -k -f /static/app.js && zstd -q -k -f /static/app.js
+    && brotli -k -f /static/app.js && zstd -q -k -f /static/app.js \
+    && : > /static/app.mjs && : > /static/app.apk
 RUN mkdir /certs && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
     -subj /CN=localhost -keyout /certs/key.pem -out /certs/cert.pem \
     && chmod 644 /certs/key.pem
@@ -313,6 +343,21 @@ info "Reverse-proxy round trip"
 check_eq "/big.txt proxies through to the upstream container" 200 "$(status "$base/big.txt")"
 check_match "response body is the upstream's, not angie's own" '^a{100,}$' "$(curl -sS --max-time 10 "$base/big.txt")"
 
+info "Forwarded headers"
+spoof=(-H 'X-Forwarded-For: 192.0.2.66')
+for loc in xff xff-own-headers; do
+  body="$(curl -sS --max-time 10 "${spoof[@]}" "$base/$loc")"
+  check_match "/$loc: the upstream gets one address, the connecting one" '^xff=[0-9a-f.:]+ conn=$' "$body"
+  check_eq "/$loc: the client's X-Forwarded-For is dropped" 0 "$(grep -c '192\.0\.2\.66' <<<"$body" || true)"
+done
+check_match "real_ip behind a load balancer passes its client's address on" '^xff=192\.0\.2\.66 ' \
+  "$(curl -sS --max-time 10 "${spoof[@]}" "$base/xff-behind-lb")"
+
+info "MIME types"
+check_match ".mjs is served as JavaScript" '^application/javascript' "$(header "$base/types/app.mjs" Content-Type)"
+check_match ".apk is served as an Android package" '^application/vnd\.android\.package-archive' \
+  "$(header "$base/types/app.apk" Content-Type)"
+
 info "Compression"
 check_match "brotli compresses a response for Accept-Encoding: br" '^br$' \
   "$(header "$base/big.txt" Content-Encoding -H 'Accept-Encoding: br')"
@@ -336,6 +381,10 @@ check_eq "TLS 1.3 handshake and HTTP/2 with the shipped settings" "200 2" \
   "$(curl -sSk --max-time 10 --tlsv1.3 --http2 -o /dev/null -w '%{http_code} %{http_version}' "$tls/ping")"
 check_eq "TLS 1.2 handshake with an ECDHE-GCM cipher" "200" \
   "$(curl -sSk --max-time 10 --tlsv1.2 --tls-max 1.2 -o /dev/null -w '%{http_code}' "$tls/ping")"
+# The client offers only the hybrid group, with the image's own curl (OpenSSL 4).
+check_eq "post-quantum key exchange (X25519MLKEM768)" 200 \
+  "$(docker run --rm "${LABELS[@]}" --network "$NETWORK" --entrypoint curl "$IMAGE" \
+     -sSk --max-time 20 --curves X25519MLKEM768 -o /dev/null -w '%{http_code}' "https://$CONTAINER/ping" 2>/dev/null)"
 
 info "Access log"
 check_match "access log reached stdout" 'GET /' "$(wait_log 'GET /')"
@@ -383,6 +432,11 @@ if [ "$TESTS" = full ]; then
   start -e ANGIE_WORKER_PROCESSES=2
   check_eq "ANGIE_WORKER_PROCESSES=2 spawns exactly 2 workers" 2 \
     "$(docker exec "$CONTAINER" sh -c "ps -o args | grep -c '[a]ngie: worker process'")"
+  worker_rss="$(docker exec "$CONTAINER" sh -c \
+    "for p in \$(ps -o pid,args | awk '/angie: worker process/ && !/awk/ {print \$1}'); do awk '/VmRSS/ {print \$2}' /proc/\$p/status; done" \
+    | sort -n | tail -1)"
+  native && check_eq "an idle worker stays under 20 MB (worker_connections)" yes \
+    "$([ "${worker_rss:-999999}" -lt 20000 ] && echo yes || echo "no: ${worker_rss} kB")"
 
   # ── Docker socket group alignment ───────────────────────────────
   # A plain file standing in for /var/run/docker.sock, owned by an arbitrary GID: the entrypoint
@@ -444,6 +498,32 @@ if [ "$TESTS" = full ]; then
   start -e ANGIE_SOCKET_CHECK=false -v "$tmp/fake.sock:/var/run/docker.sock"
   check_eq "a mounted socket nobody listens on fails the probe" 1 \
     "$(docker exec -e ANGIE_SOCKET_CHECK=true "$CONTAINER" /usr/local/bin/angie-healthcheck >/dev/null 2>&1; echo $?)"
+
+  probe_rc() { docker exec "$CONTAINER" /usr/local/bin/angie-healthcheck >/dev/null 2>&1; echo $?; }
+  signal_workers() { # signal
+    docker exec "$CONTAINER" sh -c "kill -$1 \$(ps -o pid,args | awk '/angie: worker process/ && !/awk/ {print \$1}')"
+  }
+  start -e ANGIE_WORKER_PROCESSES=2
+  signal_workers STOP
+  check_eq "frozen workers fail the healthcheck" 1 "$(probe_rc)"
+  signal_workers CONT
+  check_eq "and it passes again once they run" 0 "$(probe_rc)"
+  printf 'events {}\nhttp { server { listen 80; return 200; } }\n' > "$tmp/own.conf"
+  start -v "$tmp/own.conf:/etc/angie/angie.conf:ro"
+  check_eq "your own angie.conf, without the listener, is healthy" healthy "$(health)"
+
+  # A killed master leaves the listener's socket file behind; the next start has to bind again.
+  restart_killed() {
+    docker kill "$CONTAINER" >/dev/null
+    docker start "$CONTAINER" >/dev/null
+    wait_healthy
+  }
+  start
+  restart_killed
+  check_eq "a killed container starts again" healthy "$(health)"
+  start --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID -e ANGIE_DROP_MASTER=true
+  restart_killed
+  check_eq "also with ANGIE_DROP_MASTER and --cap-drop ALL" healthy "$(health)"
 
   # ── A real socket for the workers to reach ────────────────────
   # A second container of the image under test listens on a unix socket in a volume; the fixture's
@@ -522,16 +602,64 @@ if [ "$TESTS" = full ]; then
   watched_conf v3
   check_eq "the next good config is reloaded again" v3 "$(wait_served v3)"
 
+  # A change that fails for a reason outside the watched tree is retried, at a growing interval.
+  start -e ANGIE_WATCH_CONFIG=true -e ANGIE_WATCH_CONFIG_INTERVAL=1 \
+    -v "$tmp/reload.conf:/etc/angie/http.d/reload.conf:ro"
+  refusals() { docker logs "$CONTAINER" 2>&1 | grep -c 'NOT reloading' || true; }
+  { echo 'include /tmp/external.conf;'
+    printf 'server { listen 80; server_name reload.test; location = /rl { return 200 "v4\n"; } }\n'
+  } > "$tmp/reload.conf"
+  sleep 12
+  count="$(refusals)"
+  check_eq "a failing change is retried with backoff, not on every check" yes \
+    "$([ "$count" -ge 3 ] && [ "$count" -le 6 ] && echo yes || echo "no: $count attempts in 12s")"
+  docker exec "$CONTAINER" touch /tmp/external.conf
+  check_eq "and loaded once the cause is gone, with no further change to the tree" v4 "$(wait_served v4)"
+
+  info "ANGIE_WATCH_CONFIG with a dead Docker socket"
+  restart_socksrv() {
+    docker run --rm "${LABELS[@]}" --network none -v "$SOCKVOL:/v" "$UPSTREAM_IMAGE" rm -f /v/docker.sock
+    docker restart "$SOCKSRV" >/dev/null
+    for _ in $(seq 1 30); do docker exec "$SOCKSRV" test -S /var/run/dock/docker.sock 2>/dev/null && break; sleep 1; done
+    sock_dir "$SOCK_GID" 0750
+  }
+  watched_conf v1
+  start -e ANGIE_WATCH_CONFIG=true -e ANGIE_WATCH_CONFIG_INTERVAL=1 "${SOCK_ARGS[@]}" \
+    -v "$tmp/reload.conf:/etc/angie/http.d/reload.conf:ro"
+  docker kill "$SOCKSRV" >/dev/null
+  watched_conf v2
+  check_match "a config change waits while the socket is dead" 'Docker socket is dead — NOT reloading' \
+    "$(wait_log 'socket is dead')"
+  sleep 3
+  check_eq "the running config keeps serving" v1 "$(served)"
+  check_eq "it is said once, not on every check" 1 "$(refusals)"
+  restart_socksrv
+  check_eq "and reloaded when the socket answers again" v2 "$(wait_served v2)"
+
   info "ANGIE_SOCKET_WATCH"
   start -e ANGIE_SOCKET_WATCH=true -e ANGIE_SOCKET_WATCH_INTERVAL=1 -e ANGIE_SOCKET_WATCH_RETRIES=2 \
     "${SOCK_ARGS[@]}"
   sleep 6
   check_eq "a live socket keeps the container running" running "$(docker inspect -f '{{.State.Status}}' "$CONTAINER")"
   check_eq "and nothing is reported" 0 "$(docker logs "$CONTAINER" 2>&1 | grep -c 'docker socket unreachable' || true)"
-  docker kill "$SOCKSRV" >/dev/null
   wait_exit() {
     for _ in $(seq 1 30); do [ "$(docker inspect -f '{{.State.Status}}' "$CONTAINER")" = exited ] && break; sleep 1; done
   }
+  start -e ANGIE_SOCKET_WATCH=true -e ANGIE_SOCKET_WATCH_INTERVAL=1 -e ANGIE_SOCKET_WATCH_RETRIES=2 \
+    -e ANGIE_SOCKET_TIMEOUT=1 "${SOCK_ARGS[@]}"
+  docker pause "$SOCKSRV" >/dev/null
+  sleep 9
+  check_eq "a socket that is only slow to answer is not dead" running "$(docker inspect -f '{{.State.Status}}' "$CONTAINER")"
+  docker unpause "$SOCKSRV" >/dev/null
+  docker run --rm "${LABELS[@]}" --network none -v "$SOCKVOL:/v" "$UPSTREAM_IMAGE" rm -f /v/docker.sock
+  wait_exit
+  check_eq "a socket that disappears is dead" exited "$(docker inspect -f '{{.State.Status}}' "$CONTAINER")"
+  restart_socksrv
+  start -e ANGIE_SOCKET_WATCH=true -e ANGIE_SOCKET_WATCH_INTERVAL=1 "${SOCK_ARGS[@]}"
+  docker kill "$SOCKSRV" >/dev/null
+  check_match "the default threshold is 8 failures" 'unreachable \(1/8\)' "$(wait_log 'unreachable (1/8)' | grep -E 'unreachable \(1/' || true)"
+  start -e ANGIE_SOCKET_CHECK=false -e ANGIE_SOCKET_WATCH=true -e ANGIE_SOCKET_WATCH_INTERVAL=1 \
+    -e ANGIE_SOCKET_WATCH_RETRIES=2 "${SOCK_ARGS[@]}"
   wait_exit
   check_eq "a dead socket stops the container" exited "$(docker inspect -f '{{.State.Status}}' "$CONTAINER")"
   check_eq "gracefully, with exit code 0" 0 "$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER")"
@@ -556,7 +684,81 @@ if [ "$TESTS" = full ]; then
   check_eq "no capabilities are left" 0000000000000000 "$(capeff)"
   check_eq "NoNewPrivs is set" "1" \
     "$(docker exec "$CONTAINER" sh -c "grep NoNewPrivs /proc/1/status" | awk '{print $2}')"
+
+  info "ANGIE_DROP_MASTER=true with user: 100:101"
+  start --user 100:101 --cap-drop ALL -e ANGIE_DROP_MASTER=true \
+    --tmpfs /run:uid=100,gid=101 --tmpfs /var/cache/angie:uid=100,gid=101
+  check_eq "starts: there is nothing left to drop" healthy "$(health)"
+  check_eq "NoNewPrivs is still set" "1" \
+    "$(docker exec "$CONTAINER" sh -c "grep NoNewPrivs /proc/1/status" | awk '{print $2}')"
+
+  # ── /run from outside the container ───────────────────────────
+  # A tmpfs volume another container already wrote to has the shape of the host's /run: a whole
+  # tmpfs with files in it. ANGIE_DROP_MASTER must leave its owner alone.
+  info "ANGIE_DROP_MASTER and a mounted /run"
+  docker volume create "${LABELS[@]}" --opt type=tmpfs --opt device=tmpfs "$RUNVOL" >/dev/null
+  docker run -d --name "$RUNHOLD" "${LABELS[@]}" --network none -v "$RUNVOL:/v" "$UPSTREAM_IMAGE" \
+    sh -c 'chmod 755 /v && touch /v/docker.pid && exec sleep 600' >/dev/null
+  for _ in $(seq 1 30); do docker exec "$RUNHOLD" test -f /v/docker.pid 2>/dev/null && break; sleep 1; done
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  docker run -d --name "$CONTAINER" "${LABELS[@]}" --network none -v "$RUNVOL:/run" \
+    -e ANGIE_DROP_MASTER=true "$IMAGE" >/dev/null
+  for _ in $(seq 1 20); do [ "$(docker inspect -f '{{.State.Status}}' "$CONTAINER")" = exited ] && break; sleep 1; done
+  check_eq "a host-like /run stops the start" "exited 1" \
+    "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$CONTAINER")"
+  check_match "and says what to mount instead" '/host/run' "$(docker logs "$CONTAINER" 2>&1)"
+  check_eq "its owner is untouched" "0:0" "$(docker exec "$RUNHOLD" stat -c '%u:%g' /v)"
+  docker exec "$RUNHOLD" chown 100:101 /v
+  docker rm -f "$CONTAINER" >/dev/null
+  docker run -d --name "$CONTAINER" "${LABELS[@]}" --network none --health-interval 2s -v "$RUNVOL:/run" \
+    -e ANGIE_DROP_MASTER=true "$IMAGE" >/dev/null
+  wait_healthy
+  check_eq "a mounted /run the user can already write is used as it is" healthy "$(health)"
+
+  set_gid 59872
+  start "${HARDENED[@]}" -e ANGIE_SOCKET_CHECK=false -v "$tmp/fake.sock:/var/run/docker.sock"
+  check_eq "a tmpfs /run with the socket file mounted into it still works" healthy "$(health)"
+
+  # ── Sample vhosts ─────────────────────────────────────────────
+  # examples/http.d mounted over http.d, as the README shows, with three substitutions: discovery
+  # goes through a filtering proxy on the Docker socket, the upstream gets a name only this run's
+  # backend claims, and ACME points at a closed port so no test ever calls a real CA.
+  info "Sample vhosts (examples/http.d)"
+  mkdir -p "$tmp/examples" "$tmp/certs"
+  cp "$HERE"/examples/http.d/*.conf "$tmp/examples/"
+  sed -i "s|^docker_endpoint .*|docker_endpoint  http://sockproxy:2375;|; s|^upstream app |upstream $APP |; s|zone       app |zone       $APP |; s|http://app;|http://$APP;|" "$tmp/examples/docker.conf"
+  sed -i 's|https://acme-v02[^ ]*/directory|https://127.0.0.1:14000/dir|' "$tmp/examples/acme.conf"
+  run "$FIXTURE" cat /etc/angie/certs/cert.pem > "$tmp/certs/h3.example.com.crt"
+  run "$FIXTURE" cat /etc/angie/certs/key.pem > "$tmp/certs/h3.example.com.key"
+  chmod 755 "$tmp" "$tmp/examples" "$tmp/certs"
+  chmod 644 "$tmp/examples"/*.conf "$tmp/certs"/*
+
+  docker run -d --name "$SOCKPROXY" "${LABELS[@]}" --network "$NETWORK" --network-alias sockproxy \
+    -e CONTAINERS=1 -v /var/run/docker.sock:/var/run/docker.sock:ro "$PROXY_IMAGE" >/dev/null
+  docker run -d --name "$BACKEND" "${LABELS[@]}" --network "$NETWORK" -v "$tmp/www:/www:ro" \
+    -l "angie.http.upstreams.$APP.port=8000" -l "angie.network=$NETWORK" \
+    "$UPSTREAM_IMAGE" httpd -f -p 8000 -h /www >/dev/null
+
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  docker run -d --name "$CONTAINER" "${LABELS[@]}" --network "$NETWORK" --health-interval 2s \
+    -v "$tmp/examples:/etc/angie/http.d:ro" -v "$tmp/certs:/etc/angie/certs:ro" \
+    -p 127.0.0.1::80 "$IMAGE" >/dev/null
+  wait_healthy
+  check_eq "the samples load and serve" healthy "$(health)"
+  plain="http://$(docker port "$CONTAINER" 80/tcp | head -1)"
+  check_match "the catch-all survives the directory mount" '^(52|56)$' "$(catch_all_rc)"
+  discovered() { curl -sS --max-time 5 -H 'Host: app.example.com' "$plain/" 2>/dev/null || true; }
+  for _ in $(seq 1 30); do [ "$(discovered)" = "upstream ok" ] && break; sleep 1; done
+  check_eq "docker_endpoint discovers the labelled container through the socket proxy" "upstream ok" "$(discovered)"
+  check_eq "HTTP/3 request over QUIC" "ok 3" \
+    "$(docker run --rm "${LABELS[@]}" --network "$NETWORK" --entrypoint sh "$IMAGE" -c \
+       "curl -sSk --max-time 10 --http3-only --connect-to h3.example.com:443:$CONTAINER:443 -w '%{http_version}' https://h3.example.com/" \
+       | tr '\n' ' ')"
+  check_eq "a TLS handshake for an unknown name is refused" 35 \
+    "$(docker run --rm "${LABELS[@]}" --network "$NETWORK" --entrypoint sh "$IMAGE" -c \
+       "curl -sk -o /dev/null --max-time 10 https://$CONTAINER/; echo \$?")"
+  check_eq "no alerts or emergencies in the log" 0 "$(alerts)"
+  docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
 fi
 
 # ── Result ──────────────────────────────────────────────────────

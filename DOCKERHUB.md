@@ -31,12 +31,31 @@ services:
     image: lotuswebagency/angie:latest
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./http.d:/etc/angie/http.d:ro
+      - /var/run:/host/run:ro          # for discovery; leave out without it
+      - ./http.d:/etc/angie/http.d:ro  # hides the catch-all: copy examples/http.d/default.conf in, then add [::] listens
       - ./certs:/etc/angie/certs:ro
+      - angie-acme:/var/lib/angie/acme # ACME account key and certificates
+    environment:
+      FILE_FOR_GROUP: /host/run/docker.sock
+volumes:
+  angie-acme:
 ```
 
-The entrypoint reads the GID of `/var/run/docker.sock` and joins the
+with `docker_endpoint unix:/host/run/docker.sock;` in your vhosts.
+
+**Access to the Docker socket is root on the host**, and `:ro` does not limit the API. A filtering
+socket proxy (`docker_endpoint http://socket-proxy:2375;`) can limit Angie to the reads discovery
+needs (container environment variables stay readable); the
+[README](https://github.com/LotusWebAgency/docker-images-angie#docker-socket-access) has the
+compose file. Mount the directory, not the socket file, so a dockerd restart leaves no dead socket.
+
+Mounting over `/etc/angie/http.d` hides the image's catch-all: keep your own, for example
+[`examples/http.d/default.conf`](https://github.com/LotusWebAgency/docker-images-angie/blob/main/examples/http.d/default.conf).
+It listens on `[::]` too, so **give every vhost of yours `[::]` listeners**, or its IPv6 traffic
+hits the catch-all. The same directory has samples for discovery, HTTP/3 and ACME. On a host with many containers
+raise `docker_max_object_size` (default 64k), or nothing is discovered.
+
+The entrypoint reads the GID of `$FILE_FOR_GROUP` (default `/var/run/docker.sock`) and joins the
 `angie` worker user to that group on every start, so Angie keeps
 working when the host's `docker` group GID differs from the image's
 default (which it usually does).
@@ -71,11 +90,18 @@ The shipped `angie.conf` carries main- and http-level tuning: `pcre_jit`,
 `accept_mutex off`, `aio threads`, buffered access log, `open_file_cache`,
 upstream keepalive (`proxy_http_version 1.1` + empty `Connection`),
 `proxy_connect_timeout 5s`, gzip at level 5, TLS 1.2/1.3 with AES-GCM
-first, a shared session cache and `ssl_buffer_size 4k`. The only vhost
+first and X25519MLKEM768 key exchange, a shared session cache, `ssl_buffer_size 4k` and
+`worker_connections 8192` per worker. The only vhost
 of our own is a port-80 catch-all that closes the connection (`return 444`,
 no `default_server`, so yours wins), and your `http.d/*.conf` still decides
 everything user-visible. Anything that probes this image by IP or `localhost`
 without a vhost of yours behind it gets no response.
+
+Upstreams get `X-Forwarded-For` and `X-Real-IP` with the connecting address; a client's own
+headers are dropped. A location with its own `proxy_set_header` needs
+`include snippets/proxy-headers.conf;`. Behind a CDN
+or load balancer, add `set_real_ip_from` + `real_ip_header`
+([README](https://github.com/LotusWebAgency/docker-images-angie#client-addresses)).
 
 `worker_processes` comes from **`ANGIE_WORKER_PROCESSES`**: `auto`
 (default, Angie's own: one worker per host CPU), `cgroup` (derived from
@@ -104,11 +130,12 @@ includes; mount your own `angie.conf` and you own the directive instead.
   `ANGIE_DROP_MASTER=true` runs the whole master as `ANGIE_USER` instead;
   the entrypoint first hands that user the container's stdout/stderr pipes,
   `/run` and the ACME store, which Angie reopens by path and Docker leaves
-  root-owned. Drop the `user` directive from your config when you use it:
+  root-owned. A `/run` mounted from outside keeps its owner; if the user
+  cannot write it, the container exits and says so. Drop the `user` directive from your config when you use it:
   a non-root master ignores it and warns.
 - **`STOPSIGNAL SIGQUIT`** for clean worker drain on `docker stop`.
-- **`HEALTHCHECK`** verifies the master is alive *and*, when the socket is
-  mounted, that it still accepts connections: a dockerd restart leaves the
+- **`HEALTHCHECK`** verifies the master is alive, the workers answer on a
+  unix-socket listener *and*, when the socket is mounted, that it still accepts connections: a dockerd restart leaves the
   bind-mounted socket file pointing at a dead inode, which stays invisible
   until the next reload wipes the discovered upstreams and everything 502s.
   Set `ANGIE_HEALTHCHECK_URL` to add an HTTP probe of your own vhost.
@@ -127,8 +154,8 @@ includes; mount your own `angie.conf` and you own the directive instead.
 | `ANGIE_WORKER_PROCESSES` | `auto`               | `auto`, `cgroup` (derive from the container's CPU limit), or a literal worker count.                |
 | `ANGIE_SOCKET_CHECK`      | `true`       | Healthcheck probes the mounted socket. `false` skips it.                                           |
 | `ANGIE_HEALTHCHECK_URL`   | _(unset)_    | Extra HTTP probe for the healthcheck, e.g. `http://127.0.0.1/ping`.                                |
-| `ANGIE_SOCKET_WATCH`      | _(unset)_    | `true` stops the container when the socket dies, so the restart policy re-binds it (needs `restart: always`/`unless-stopped`). |
-| `ANGIE_WATCH_CONFIG`      | _(unset)_    | `true` watches `/etc/angie` and reloads on change — but only after `angie -t` passes, so a broken config never takes the vhost down. |
+| `ANGIE_SOCKET_WATCH`      | _(unset)_    | `true` stops the container when the socket is gone or refuses connections (8 checks, 15s apart), so the restart policy re-binds it (needs `restart: always`/`unless-stopped`; leave it off with `live-restore`). |
+| `ANGIE_WATCH_CONFIG`      | _(unset)_    | `true` watches `/etc/angie` and reloads on change, only after `angie -t` passes; a failed change is retried with backoff, and waits while the Docker socket is dead or hung. |
 
 ## The docker.sock group
 
@@ -144,7 +171,7 @@ their groups from `/etc/group`; discovery then fails silently. The
 
 ## Migrating from `dementev/angie`
 
-The contract is the same: entrypoint variables, healthcheck, `ANGIE_DROP_MASTER`, `http.d/` and `main.d/`, ports. The base is now Wolfi, Angie is built from source, and the worker user is 100:101 instead of 999:999, so bind-mounted and volume files need a chown. The README lists every difference and what to check: [Migrating from `dementev/angie`](https://github.com/LotusWebAgency/docker-images-angie#migrating-from-dementevangie).
+The contract is the same: entrypoint variables, healthcheck, `ANGIE_DROP_MASTER`, `http.d/` and `main.d/`, ports. Differences in defaults: `worker_connections` is 8192 and a client's `X-Forwarded-For` and `X-Real-IP` are not passed upstream. The base is now Wolfi, Angie is built from source, and the worker user is 100:101 instead of 999:999, so bind-mounted and volume files need a chown. The README lists every difference and what to check: [Migrating from `dementev/angie`](https://github.com/LotusWebAgency/docker-images-angie#migrating-from-dementevangie).
 
 ## Security and provenance
 
@@ -163,6 +190,7 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-images-workflows/\.github/workflows/build-image\.yml@' \
   --certificate-github-workflow-repository LotusWebAgency/docker-images-angie \
+  --certificate-github-workflow-ref refs/heads/main \
   lotuswebagency/angie:latest
 ```
 

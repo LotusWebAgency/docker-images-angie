@@ -42,11 +42,16 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-images-workflows/\.github/workflows/build-image\.yml@' \
   --certificate-github-workflow-repository LotusWebAgency/docker-images-angie \
+  --certificate-github-workflow-ref refs/heads/main \
   lotuswebagency/angie:latest
 ```
 
 The Wolfi base is pinned by digest and refreshed by hand in release passes; the weekly rebuild
 runs `apk upgrade` for the packages on top of it (OpenSSL, PCRE2, zlib, brotli, zstd, curl).
+**Access to the Docker socket is root on the host**, and mounting it `:ro` does not limit the API.
+Service discovery needs that access: give it only to a proxy you trust with the host, or put a
+filtering socket proxy in between ([README](README.md#docker-socket-access)).
+
 **Angie, ngx_brotli, zstd-nginx-module and ngx_cache_purge are compiled from pinned source**, so
 the Trivy scan, which reads package databases, cannot see them. They move only when someone bumps
 the pins in the `Dockerfile`: watch [Angie's security advisories](https://angie.software/security/)

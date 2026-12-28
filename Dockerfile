@@ -120,9 +120,14 @@ RUN set -eux; \
              /var/lib/angie/acme \
              /etc/angie/main.d \
              /etc/angie/http.d \
+             /etc/angie/snippets \
              /etc/angie/stream.d; \
     # load_module "modules/x.so" resolves against the prefix, so users' existing lines keep working.
     ln -sfn /usr/lib/angie/modules /etc/angie/modules; \
+    # Types the upstream mime.types lacks: files would go out as application/octet-stream. Added
+    # here, not in angie.conf, which users replace while they still include mime.types.
+    sed -i 's|^\( *application/javascript  *\)js;$|\1js mjs;\n    application/vnd.android.package-archive          apk;|' /etc/angie/mime.types; \
+    grep -q ' js mjs;$' /etc/angie/mime.types; grep -q ' apk;$' /etc/angie/mime.types; \
     # Main-level include dir. The entrypoint rewrites worker_processes.conf
     # from ANGIE_WORKER_PROCESSES on every start; this baked default keeps
     # the old behavior if /etc/angie is mounted read-only (an empty include
@@ -140,6 +145,8 @@ COPY --chmod=0755 angie-healthcheck.sh /usr/local/bin/angie-healthcheck
 # hosts in place of a welcome page.
 COPY --chmod=0644 angie.conf /etc/angie/angie.conf
 COPY --chmod=0644 http.d/default.conf /etc/angie/http.d/default.conf
+# For locations that set their own proxy_set_header and so lose the inherited ones.
+COPY --chmod=0644 snippets/proxy-headers.conf /etc/angie/snippets/proxy-headers.conf
 COPY LICENSE /usr/share/licenses/lotuswebagency-angie/LICENSE
 
 # Build-time gate: a typo in the baked config never ships.
@@ -167,7 +174,7 @@ EXPOSE 80/tcp 443/tcp 443/udp
 
 STOPSIGNAL SIGQUIT
 
-# Master alive + (when mounted) the Docker socket still answers, so a dead
+# Master alive, workers answering + (when mounted) the Docker socket still answers, so a dead
 # socket shows up before the next reload turns it into a sitewide 502.
 # Set ANGIE_HEALTHCHECK_URL to add an HTTP probe of your own vhost.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

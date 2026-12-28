@@ -32,7 +32,7 @@ services:
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes:
       - /var/run:/host/run:ro          # for discovery; leave out without it
-      - ./http.d:/etc/angie/http.d:ro  # replaces the catch-all: copy examples/http.d/default.conf into it
+      - ./http.d:/etc/angie/http.d:ro  # hides the catch-all: copy examples/http.d/default.conf in, then add [::] listens
       - ./certs:/etc/angie/certs:ro
       - angie-acme:/var/lib/angie/acme # ACME account key and certificates
     environment:
@@ -44,13 +44,15 @@ volumes:
 with `docker_endpoint unix:/host/run/docker.sock;` in your vhosts.
 
 **Access to the Docker socket is root on the host**, and `:ro` does not limit the API. A filtering
-socket proxy (`docker_endpoint http://socket-proxy:2375;`) limits Angie to reading containers; the
+socket proxy (`docker_endpoint http://socket-proxy:2375;`) can limit Angie to the reads discovery
+needs (container environment variables stay readable); the
 [README](https://github.com/LotusWebAgency/docker-images-angie#docker-socket-access) has the
 compose file. Mount the directory, not the socket file, so a dockerd restart leaves no dead socket.
 
 Mounting over `/etc/angie/http.d` hides the image's catch-all: keep your own, for example
 [`examples/http.d/default.conf`](https://github.com/LotusWebAgency/docker-images-angie/blob/main/examples/http.d/default.conf).
-The same directory has samples for discovery, HTTP/3 and ACME. On a host with many containers
+It listens on `[::]` too, so **give every vhost of yours `[::]` listeners**, or its IPv6 traffic
+hits the catch-all. The same directory has samples for discovery, HTTP/3 and ACME. On a host with many containers
 raise `docker_max_object_size` (default 64k), or nothing is discovered.
 
 The entrypoint reads the GID of `$FILE_FOR_GROUP` (default `/var/run/docker.sock`) and joins the
@@ -95,8 +97,9 @@ no `default_server`, so yours wins), and your `http.d/*.conf` still decides
 everything user-visible. Anything that probes this image by IP or `localhost`
 without a vhost of yours behind it gets no response.
 
-Upstreams get `X-Forwarded-For: <the connecting address>`; a client's own header is dropped. A
-location with its own `proxy_set_header` needs `include snippets/proxy-headers.conf;`. Behind a CDN
+Upstreams get `X-Forwarded-For` and `X-Real-IP` with the connecting address; a client's own
+headers are dropped. A location with its own `proxy_set_header` needs
+`include snippets/proxy-headers.conf;`. Behind a CDN
 or load balancer, add `set_real_ip_from` + `real_ip_header`
 ([README](https://github.com/LotusWebAgency/docker-images-angie#client-addresses)).
 
@@ -152,7 +155,7 @@ includes; mount your own `angie.conf` and you own the directive instead.
 | `ANGIE_SOCKET_CHECK`      | `true`       | Healthcheck probes the mounted socket. `false` skips it.                                           |
 | `ANGIE_HEALTHCHECK_URL`   | _(unset)_    | Extra HTTP probe for the healthcheck, e.g. `http://127.0.0.1/ping`.                                |
 | `ANGIE_SOCKET_WATCH`      | _(unset)_    | `true` stops the container when the socket is gone or refuses connections (8 checks, 15s apart), so the restart policy re-binds it (needs `restart: always`/`unless-stopped`; leave it off with `live-restore`). |
-| `ANGIE_WATCH_CONFIG`      | _(unset)_    | `true` watches `/etc/angie` and reloads on change, only after `angie -t` passes; a failed change is retried with backoff, and waits while the Docker socket is dead. |
+| `ANGIE_WATCH_CONFIG`      | _(unset)_    | `true` watches `/etc/angie` and reloads on change, only after `angie -t` passes; a failed change is retried with backoff, and waits while the Docker socket is dead or hung. |
 
 ## The docker.sock group
 
@@ -168,7 +171,7 @@ their groups from `/etc/group`; discovery then fails silently. The
 
 ## Migrating from `dementev/angie`
 
-The contract is the same: entrypoint variables, healthcheck, `ANGIE_DROP_MASTER`, `http.d/` and `main.d/`, ports. Differences in defaults: `worker_connections` is 8192 and a client's `X-Forwarded-For` is not passed upstream. The base is now Wolfi, Angie is built from source, and the worker user is 100:101 instead of 999:999, so bind-mounted and volume files need a chown. The README lists every difference and what to check: [Migrating from `dementev/angie`](https://github.com/LotusWebAgency/docker-images-angie#migrating-from-dementevangie).
+The contract is the same: entrypoint variables, healthcheck, `ANGIE_DROP_MASTER`, `http.d/` and `main.d/`, ports. Differences in defaults: `worker_connections` is 8192 and a client's `X-Forwarded-For` and `X-Real-IP` are not passed upstream. The base is now Wolfi, Angie is built from source, and the worker user is 100:101 instead of 999:999, so bind-mounted and volume files need a chown. The README lists every difference and what to check: [Migrating from `dementev/angie`](https://github.com/LotusWebAgency/docker-images-angie#migrating-from-dementevangie).
 
 ## Security and provenance
 

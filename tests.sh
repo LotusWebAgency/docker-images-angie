@@ -17,7 +17,7 @@ TESTS="${TESTS:-full}"
 case "$TESTS" in full|smoke) ;; *) echo "TESTS must be full or smoke, got $TESTS" >&2; exit 2 ;; esac
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UPSTREAM_IMAGE=busybox:1.38
-PROXY_IMAGE=ghcr.io/tecnativa/docker-socket-proxy:3.4@sha256:4b1720d61e834edd1045a6ea10ed1695d86a61b9e84ea4a4fd07069298cc8fd2
+PROXY_IMAGE=ghcr.io/wollomatic/socket-proxy:1.14.0@sha256:b9e5b7e320287ea329229c9cbe9c2f78492befe408c4510c6c76cd897696fa88
 NETWORK="lwa-angie-test-net-$$"
 UPSTREAM="lwa-angie-test-upstream-$$"
 FIXTURE="lwa-angie-test-fixture-$$"
@@ -26,6 +26,7 @@ SOCKSRV="lwa-angie-test-socksrv-$$"
 SOCKVOL="lwa-angie-test-sock-$$"
 RUNHOLD="lwa-angie-test-runhold-$$"
 RUNVOL="lwa-angie-test-run-$$"
+EMPTYVOL="lwa-angie-test-empty-$$"
 SOCKPROXY="lwa-angie-test-sockproxy-$$"
 BACKEND="lwa-angie-test-backend-$$"
 APP="lwaapp$$"
@@ -39,7 +40,7 @@ info() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 tmp="$(mktemp -d)"
 cleanup() {
   docker rm -fv "$CONTAINER" "$SOCKSRV" "$UPSTREAM" "$RUNHOLD" "$SOCKPROXY" "$BACKEND" >/dev/null 2>&1 || true
-  docker volume rm "$SOCKVOL" "$RUNVOL" >/dev/null 2>&1 || true
+  docker volume rm "$SOCKVOL" "$RUNVOL" "$EMPTYVOL" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
   docker rmi -f "$FIXTURE" >/dev/null 2>&1 || true
   rm -rf "$tmp"
@@ -224,7 +225,7 @@ server {
 
 server {
     listen 8081;
-    location / { return 200 "xff=\$http_x_forwarded_for conn=\$http_connection\n"; }
+    location / { return 200 "xff=\$http_x_forwarded_for conn=\$http_connection real=\$http_x_real_ip proto=\$http_x_forwarded_proto fhost=\$http_x_forwarded_host fport=\$http_x_forwarded_port fwd=\$http_forwarded\n"; }
 }
 
 # TLS with the shipped ssl_* settings (ciphers, curves, session cache), HTTP/2 on top.
@@ -309,9 +310,9 @@ proc_users() {
   docker exec "$CONTAINER" sh -c "ps -o user,args | grep '$1' | grep -v grep" | awk '{print $1}' | sort -u | tr '\n' ' '
 }
 capeff() { docker exec "$CONTAINER" sh -c 'grep CapEff /proc/1/status' | awk '{print $2}'; }
-wait_log() { # pattern -> the last log lines once they match (or after 12s)
+wait_log() { # pattern [seconds] -> the last log lines once they match (or after 12s)
   local logs=""
-  for _ in $(seq 1 12); do
+  for _ in $(seq 1 "${2:-12}"); do
     logs="$(docker logs "$CONTAINER" 2>&1 | tail -40)"
     grep -q -- "$1" <<<"$logs" && break
     sleep 1
@@ -344,12 +345,17 @@ check_eq "/big.txt proxies through to the upstream container" 200 "$(status "$ba
 check_match "response body is the upstream's, not angie's own" '^a{100,}$' "$(curl -sS --max-time 10 "$base/big.txt")"
 
 info "Forwarded headers"
-spoof=(-H 'X-Forwarded-For: 192.0.2.66')
+spoof=(-H 'X-Forwarded-For: 192.0.2.66' -H 'X-Real-IP: 192.0.2.67' -H 'Forwarded: for=192.0.2.68'
+  -H 'X-Forwarded-Host: evil.invalid' -H 'X-Forwarded-Port: 1' -H 'X-Forwarded-Proto: https')
 for loc in xff xff-own-headers; do
   body="$(curl -sS --max-time 10 "${spoof[@]}" "$base/$loc")"
-  check_match "/$loc: the upstream gets one address, the connecting one" '^xff=[0-9a-f.:]+ conn=$' "$body"
-  check_eq "/$loc: the client's X-Forwarded-For is dropped" 0 "$(grep -c '192\.0\.2\.66' <<<"$body" || true)"
+  check_match "/$loc: the upstream gets one address, the connecting one" '^xff=([0-9a-f.:]+) conn= real=\1 ' "$body"
+  check_eq "/$loc: the client's X-Forwarded-For and X-Real-IP are dropped" 0 "$(grep -Ec '192\.0\.2\.6[67]' <<<"$body" || true)"
 done
+check_match "a plain proxy_pass keeps a load balancer's X-Forwarded-Proto" ' proto=https ' \
+  "$(curl -sS --max-time 10 "${spoof[@]}" "$base/xff")"
+check_match "the snippet replaces or removes the other forwarded headers" \
+  ' proto=http fhost=[0-9.]+ fport=80 fwd=$' "$(curl -sS --max-time 10 "${spoof[@]}" "$base/xff-own-headers")"
 check_match "real_ip behind a load balancer passes its client's address on" '^xff=192\.0\.2\.66 ' \
   "$(curl -sS --max-time 10 "${spoof[@]}" "$base/xff-behind-lb")"
 
@@ -524,6 +530,17 @@ if [ "$TESTS" = full ]; then
   start --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID -e ANGIE_DROP_MASTER=true
   restart_killed
   check_eq "also with ANGIE_DROP_MASTER and --cap-drop ALL" healthy "$(health)"
+  # run_killed <docker run args, image included>: started, killed and started again.
+  run_killed() {
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    docker run -d --name "$CONTAINER" "${LABELS[@]}" --network none --health-interval 2s "$@" >/dev/null
+    wait_healthy
+    restart_killed
+  }
+  run_killed "$IMAGE" sh -c 'angie -t && exec angie -g "daemon off;"'
+  check_eq "also with a command that checks the config before it starts angie" healthy "$(health)"
+  run_killed --entrypoint angie "$IMAGE" -g 'daemon off;'
+  check_eq "also when started around the entrypoint" healthy "$(health)"
 
   # ── A real socket for the workers to reach ────────────────────
   # A second container of the image under test listens on a unix socket in a volume; the fixture's
@@ -584,8 +601,8 @@ if [ "$TESTS" = full ]; then
     printf 'server { listen 80; server_name reload.test; location = /rl { return 200 "%s\n"; } }\n' "$1" > "$tmp/reload.conf"
   }
   served() { curl -sS --max-time 5 -H 'Host: reload.test' "$base/rl" 2>/dev/null || true; }
-  wait_served() { # expected
-    for _ in $(seq 1 20); do [ "$(served)" = "$1" ] && break; sleep 1; done
+  wait_served() { # expected [seconds]
+    for _ in $(seq 1 "${2:-20}"); do [ "$(served)" = "$1" ] && break; sleep 1; done
     served
   }
   watched_conf v1
@@ -595,7 +612,7 @@ if [ "$TESTS" = full ]; then
   check_eq "the vhost serves its first version" v1 "$(served)"
   watched_conf v2
   check_eq "a config change is reloaded" v2 "$(wait_served v2)"
-  check_match "the reload is logged" 'config changed — reloaded' "$(docker logs "$CONTAINER" 2>&1)"
+  check_match "the reload is logged" 'config changed — reloaded' "$(wait_log 'config changed — reloaded')"
   printf 'server { listen 80; server_name reload.test; this_is_not_a_directive; }\n' > "$tmp/reload.conf"
   check_match "a config that does not parse is refused" 'failed to parse — NOT reloading' "$(wait_log 'NOT reloading')"
   check_eq "and the running config keeps serving" v2 "$(served)"
@@ -635,6 +652,45 @@ if [ "$TESTS" = full ]; then
   check_eq "it is said once, not on every check" 1 "$(refusals)"
   restart_socksrv
   check_eq "and reloaded when the socket answers again" v2 "$(wait_served v2)"
+
+  info "ANGIE_WATCH_CONFIG with a hung Docker daemon"
+  watched_conf v1
+  start -e ANGIE_WATCH_CONFIG=true -e ANGIE_WATCH_CONFIG_INTERVAL=1 -e ANGIE_SOCKET_TIMEOUT=1 "${SOCK_ARGS[@]}" \
+    -v "$tmp/reload.conf:/etc/angie/http.d/reload.conf:ro"
+  docker pause "$SOCKSRV" >/dev/null
+  watched_conf v2
+  check_match "a config change waits while the socket does not answer" 'Docker socket is slow — NOT reloading' \
+    "$(wait_log 'socket is slow')"
+  sleep 3
+  check_eq "the running config keeps serving" v1 "$(served)"
+  docker unpause "$SOCKSRV" >/dev/null
+  check_eq "and reloaded once the daemon answers" v2 "$(wait_served v2)"
+
+  # The socket is there, but user 100 has no access to it: that says nothing about the daemon.
+  info "ANGIE_WATCH_CONFIG without access to the Docker socket"
+  sock_dir "$SOCK_GID" 0755
+  watched_conf v1
+  start --user 100:101 --tmpfs /run:uid=100,gid=101 --tmpfs /var/cache/angie:uid=100,gid=101 \
+    -e ANGIE_SOCKET_CHECK=false -e ANGIE_WATCH_CONFIG=true -e ANGIE_WATCH_CONFIG_INTERVAL=1 "${SOCK_ARGS[@]}" \
+    -v "$tmp/reload.conf:/etc/angie/http.d/reload.conf:ro"
+  watched_conf v2
+  check_eq "a config change is still reloaded" v2 "$(wait_served v2)"
+  sock_dir "$SOCK_GID" 0750
+
+  # A second angie holds a port: `angie -t` lets that pass, the reload does not.
+  info "ANGIE_WATCH_CONFIG with a reload the master rejects"
+  watched_conf v1
+  start -e ANGIE_WATCH_CONFIG=true -e ANGIE_WATCH_CONFIG_INTERVAL=1 \
+    -v "$tmp/reload.conf:/etc/angie/http.d/reload.conf:ro"
+  docker exec "$CONTAINER" sh -c "printf 'pid /tmp/holder.pid;\nevents {}\nhttp { server { listen 8099; return 200; } }\n' > /tmp/holder.conf && angie -c /tmp/holder.conf" >/dev/null 2>&1
+  { printf 'server { listen 80; server_name reload.test; location = /rl { return 200 "v5\\n"; } }\n'
+    echo 'server { listen 8099; }'
+  } > "$tmp/reload.conf"
+  check_match "a rejected reload is not reported as done" 'did not take it' "$(wait_log 'did not take it' 40)"
+  check_eq "and the running config keeps serving" v1 "$(served)"
+  check_eq "nothing claims it was reloaded" 0 "$(docker logs "$CONTAINER" 2>&1 | grep -c 'config changed — reloaded' || true)"
+  docker exec "$CONTAINER" sh -c 'kill "$(cat /tmp/holder.pid)"'
+  check_eq "it is retried and loaded once the port is free" v5 "$(wait_served v5 45)"
 
   info "ANGIE_SOCKET_WATCH"
   start -e ANGIE_SOCKET_WATCH=true -e ANGIE_SOCKET_WATCH_INTERVAL=1 -e ANGIE_SOCKET_WATCH_RETRIES=2 \
@@ -714,6 +770,15 @@ if [ "$TESTS" = full ]; then
     -e ANGIE_DROP_MASTER=true "$IMAGE" >/dev/null
   wait_healthy
   check_eq "a mounted /run the user can already write is used as it is" healthy "$(health)"
+  docker volume create "${LABELS[@]}" "$EMPTYVOL" >/dev/null
+  for vol in "$EMPTYVOL:/run" /run; do
+    docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
+    docker run -d --name "$CONTAINER" "${LABELS[@]}" --network none --health-interval 2s -v "$vol" \
+      -e ANGIE_DROP_MASTER=true "$IMAGE" >/dev/null
+    wait_healthy
+    check_eq "an empty volume on /run (-v $vol) starts" healthy "$(health)"
+  done
+  docker rm -fv "$CONTAINER" >/dev/null
 
   set_gid 59872
   start "${HARDENED[@]}" -e ANGIE_SOCKET_CHECK=false -v "$tmp/fake.sock:/var/run/docker.sock"
@@ -733,8 +798,13 @@ if [ "$TESTS" = full ]; then
   chmod 755 "$tmp" "$tmp/examples" "$tmp/certs"
   chmod 644 "$tmp/examples"/*.conf "$tmp/certs"/*
 
+  # The proxy with the allowlist the README gives.
+  docker_gid="$(docker run --rm "${LABELS[@]}" --network none -v /var/run/docker.sock:/s "$UPSTREAM_IMAGE" stat -c %g /s)"
+  allow="$(sed -n "s/.*'-allowGET=\(.*\)'.*/\1/p" "$HERE/README.md")"
   docker run -d --name "$SOCKPROXY" "${LABELS[@]}" --network "$NETWORK" --network-alias sockproxy \
-    -e CONTAINERS=1 -v /var/run/docker.sock:/var/run/docker.sock:ro "$PROXY_IMAGE" >/dev/null
+    --user "65534:$docker_gid" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v /var/run/docker.sock:/var/run/docker.sock:ro "$PROXY_IMAGE" \
+    -listenip=0.0.0.0 "-allowfrom=$CONTAINER" "-allowGET=$allow" -watchdoginterval=60 -stoponwatchdog >/dev/null
   docker run -d --name "$BACKEND" "${LABELS[@]}" --network "$NETWORK" -v "$tmp/www:/www:ro" \
     -l "angie.http.upstreams.$APP.port=8000" -l "angie.network=$NETWORK" \
     "$UPSTREAM_IMAGE" httpd -f -p 8000 -h /www >/dev/null
@@ -750,6 +820,18 @@ if [ "$TESTS" = full ]; then
   discovered() { curl -sS --max-time 5 -H 'Host: app.example.com' "$plain/" 2>/dev/null || true; }
   for _ in $(seq 1 30); do [ "$(discovered)" = "upstream ok" ] && break; sleep 1; done
   check_eq "docker_endpoint discovers the labelled container through the socket proxy" "upstream ok" "$(discovered)"
+  api() { docker exec "$CONTAINER" curl -s -o /dev/null --max-time 10 -w '%{http_code}' "http://sockproxy:2375$1"; }
+  check_eq "the proxy lets a container be inspected" 200 "$(api "/containers/$BACKEND/json")"
+  check_eq "but not its files or logs" "403 403 403" \
+    "$(api "/containers/$BACKEND/archive?path=/etc/hostname") $(api "/containers/$BACKEND/export") $(api "/containers/$BACKEND/logs?stdout=1")"
+  # IPv6 with default.conf in place: every sample vhost listens on [::] too.
+  v6() { docker exec "$CONTAINER" curl -sSk --max-time 10 --connect-to "$1:$2:[::1]:$2" "${@:3}" 2>&1 || true; }
+  check_eq "a sample vhost answers over IPv6" ok "$(v6 h3.example.com 443 https://h3.example.com/)"
+  check_eq "over IPv6 and QUIC too" ok "$(v6 h3.example.com 443 --http3-only https://h3.example.com/)"
+  check_eq "and on port 80" "upstream ok" "$(v6 app.example.com 80 http://app.example.com/)"
+  check_eq "an unknown name over QUIC is refused" 000 \
+    "$(docker run --rm "${LABELS[@]}" --network "$NETWORK" --entrypoint sh "$IMAGE" -c \
+       "curl -sk -o /dev/null --max-time 10 --http3-only --connect-to unknown.invalid:443:$CONTAINER:443 -w '%{http_code}' https://unknown.invalid/; true")"
   check_eq "HTTP/3 request over QUIC" "ok 3" \
     "$(docker run --rm "${LABELS[@]}" --network "$NETWORK" --entrypoint sh "$IMAGE" -c \
        "curl -sSk --max-time 10 --http3-only --connect-to h3.example.com:443:$CONTAINER:443 -w '%{http_version}' https://h3.example.com/" \

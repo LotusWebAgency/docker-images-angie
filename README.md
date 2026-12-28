@@ -63,7 +63,13 @@ before `default.conf`. It does not listen on 443.
 **Mounting a directory over `/etc/angie/http.d` hides it**, and then your first vhost answers
 unknown hosts. Keep a catch-all in that directory:
 [`examples/http.d/default.conf`](examples/http.d/default.conf) has one with `default_server` for
-ports 80 and 443 (`ssl_reject_handshake`). Probing this image by IP or `localhost` without a
+ports 80 and 443 (`ssl_reject_handshake`, TCP and QUIC).
+
+**Before you copy it:** it listens on `[::]` as well, so give every vhost of yours the matching
+`[::]` listeners. A vhost with only `listen 443 ssl` has its IPv6 handshakes refused, and one with
+only `listen 80` gets its IPv6 requests dropped.
+
+Probing this image by IP or `localhost` without a
 vhost of yours behind it (an `ANGIE_HEALTHCHECK_URL`, a load-balancer check) gets a closed
 connection: point the probe at one of your vhosts.
 
@@ -118,8 +124,8 @@ and logs a warning: a non-root master cannot switch users, so drop it from
 `angie.conf` when you use this. With `user: "100:101"` in compose there is nothing left to drop,
 and the variable only sets `no_new_privs`.
 
-`/run` is chowned only when it belongs to the container: its own directory, or a fresh tmpfs. A
-`/run` mounted from outside (a host `/var/run` bind mount, a volume with files in it) keeps its
+`/run` is chowned only when it belongs to the container: its own directory, or an empty tmpfs or
+Docker volume. A bind mount (a host `/var/run`), or a tmpfs or volume with files in it, keeps its
 owner, and if `$ANGIE_USER` cannot write there the container exits with a message. Mount the
 host's `/var/run` at `/host/run:ro` instead (see [Docker socket access](#docker-socket-access)).
 
@@ -153,9 +159,18 @@ services:
     networks: [edge, socket]
     # docker_endpoint http://socket-proxy:2375;
   socket-proxy:
-    image: tecnativa/docker-socket-proxy:3.4
-    environment:
-      CONTAINERS: 1          # reads only; POST stays off
+    image: ghcr.io/wollomatic/socket-proxy:1.14.0
+    restart: always
+    user: "65534:999"          # your host's docker GID: stat -c %g /var/run/docker.sock
+    command:
+      - '-listenip=0.0.0.0'
+      - '-allowfrom=angie'     # the service that may connect
+      - '-allowGET=(/v1\.[0-9]+)?/(version|events|containers/json|containers/[a-zA-Z0-9_.-]+/json)'
+      - '-watchdoginterval=60' # a dockerd restart leaves a dead socket file behind: exit, and
+      - '-stoponwatchdog'      # let the restart policy mount the new one
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [socket]
@@ -165,7 +180,10 @@ networks:
     internal: true
 ```
 
-Reading containers still includes their environment variables, so keep that network to these two.
+This refuses writes and also container files (`/archive`, `/export`) and logs. Inspecting a
+container still returns its environment variables, secrets included, so keep that network to these
+two. A proxy that opens the whole `/containers` prefix (such as `docker-socket-proxy` with
+`CONTAINERS=1`) blocks writes but lets any container's files, logs and environment be read.
 
 Discovery reads the whole container list into one buffer of `docker_max_object_size` (default 64k).
 A busy host exceeds that and nothing is discovered (`Docker sends too large` in the log): raise it,
@@ -174,9 +192,9 @@ for example `docker_max_object_size 1m;`.
 ## Latency tuning
 
 The shipped `/etc/angie/angie.conf` is Angie's stock file with
-main- and http-level tuning applied. Its only server is the healthcheck's unix-socket
-listener, so your `http.d/*.conf` is still the source of truth — and mounting your own
-`angie.conf` replaces all of it.
+main- and http-level tuning applied. It holds no vhost (the entrypoint adds only the
+healthcheck's unix-socket listener), so your `http.d/*.conf` is still the source of truth — and
+mounting your own `angie.conf` replaces all of it.
 
 | Setting | Why |
 |---|---|
@@ -204,20 +222,22 @@ directives, so they stay yours — put them in your own vhost.
 
 ## Client addresses
 
-The shipped `angie.conf` sends upstreams `X-Forwarded-For: <the connecting address>`, replacing
-whatever the client sent, so a backend that trusts the header cannot be spoofed. A location or
+The shipped `angie.conf` sends upstreams `X-Forwarded-For` and `X-Real-IP` with the connecting
+address, replacing whatever the client sent, so a backend that trusts them cannot be spoofed. A location or
 server that sets any `proxy_set_header` of its own inherits none of these; include the shipped
 snippet there:
 
 ```nginx
 location / {
-    include snippets/proxy-headers.conf;   # Connection "", Host, X-Real-IP, X-Forwarded-For, X-Forwarded-Proto
+    include snippets/proxy-headers.conf;
     proxy_set_header X-Extra 1;
     proxy_pass http://app;
 }
 ```
 
-The snippet already sets those five: don't set them again next to it.
+The snippet sets `Connection ""`, `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`,
+`X-Forwarded-Host` and `X-Forwarded-Port`, and removes `Forwarded`: don't set those again next to
+it.
 
 Behind a CDN or load balancer, tell Angie whom to trust, and the header carries the client it
 reports:
@@ -228,96 +248,25 @@ real_ip_header    X-Forwarded-For;
 real_ip_recursive on;
 ```
 
-Upgrading: a client's `X-Forwarded-For` is no longer passed through. If your `http.d` sets
-`proxy_set_header X-Forwarded-For` outside a `server` block, remove it, or upstreams get two.
+Without the snippet, a plain `proxy_pass` passes `X-Forwarded-Proto`, `X-Forwarded-Host`,
+`X-Forwarded-Port` and `Forwarded` on as the client sent them.
 
-### worker_processes
+**`X-Forwarded-Proto` behind a load balancer that terminates TLS.** The snippet sets it to the
+scheme Angie was reached on, which is `http` there, and the backend may redirect forever. In those
+locations write the headers out in place of the include, safe only when nothing but the balancer
+can reach Angie:
 
-Angie's `auto` counts *host* CPUs and knows nothing about the container's
-cgroup quota, so a `cpus: 2` container on a 16-core host starts 16 workers
-to fight over two cores' worth of runtime. `ANGIE_WORKER_PROCESSES` picks
-the value instead:
-
-| Value | Result |
-|---|---|
-| `auto` (default) | Angie's own `auto` — one worker per host CPU. Unchanged behavior. |
-| `cgroup` | Derived from this container's CPU limit: the cgroup (v2 or v1) quota rounded to the nearest whole CPU, capped by the affinity mask so `--cpuset-cpus` counts too. Unlimited falls back to `nproc`. |
-| `<n>` | Literally that many. |
-
-```yaml
-services:
-  angie:
-    image: lotuswebagency/angie:latest
-    cpus: 2
-    environment:
-      ANGIE_WORKER_PROCESSES: cgroup   # -> worker_processes 2;
+```nginx
+proxy_set_header Connection        "";
+proxy_set_header Host              $host;
+proxy_set_header X-Real-IP         $remote_addr;
+proxy_set_header X-Forwarded-For   $remote_addr;
+proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;   # the balancer's
 ```
 
-Anything that isn't `auto`, `cgroup` or a positive integer warns and falls
-back to `auto`.
-
-The entrypoint writes the directive to
-`/etc/angie/main.d/worker_processes.conf` on every start (only when the
-value actually changes, so the config watchdog doesn't see it as a deploy),
-and the shipped `angie.conf` pulls it in with
-`include /etc/angie/main.d/*.conf;`. Two consequences:
-
-- **Mount your own `angie.conf` and the variable does nothing** — you own
-  the directive at that point.
-- `main.d/` is a general main-level drop-in dir, which is where the
-  `load_module` lines for the bundled modules can live now instead of
-  forcing you to replace `angie.conf` wholesale.
-
-If `/etc/angie` is mounted read-only the write fails, the entrypoint says
-so loudly, and the baked `worker_processes auto;` stays in effect.
-
-## Hardening
-
-- Angie, the three modules and the Wolfi base are pinned in the `Dockerfile`: the source
-  tarballs by sha256, the base by digest. The Angie tarball's signature was checked against
-  the signing key published at [angie.software](https://angie.software/keys/angie-signing.gpg).
-- Compiled with the family kit's flags; `kit/elf-audit.sh` fails the build on a missing PIE,
-  RELRO, BIND_NOW, NX or CET, on an RPATH, and on setuid/setgid files.
-- Every setuid/setgid bit is stripped, and the busybox applets with no job in a proxy
-  (network, login, namespace, privilege) are removed.
-- `apk upgrade` at build time, no apk cache, no debug binary or modules, no docs.
-- `server_tokens off`, TLS 1.1 and older not offered, slowloris timeouts on the client
-  side (`client_header_timeout` / `client_body_timeout` 15s).
-- `ANGIE_DROP_MASTER=true` drops all inheritable capabilities and sets
-  `no_new_privs` on the master.
-
-### Read-only root filesystem, no capabilities
-
-`tests.sh` runs three variants, all with `--read-only --cap-drop ALL`. The writable paths are
-tmpfs: `/run` (pid and lock files) and `/var/cache/angie` (temp and cache directories), plus
-`/var/lib/angie/acme` if you use the built-in ACME client (better a volume, to keep the account
-and certificates). The directory ships owned by `angie` (0700), so a new named volume works for
-every mode, `user: "100:101"` included. A tmpfs or an existing volume is root-owned: with the
-default root master that is fine, with `ANGIE_DROP_MASTER=true` the entrypoint chowns it, and with
-`user: "100:101"` use `tmpfs: /var/lib/angie/acme:uid=100,gid=101` or chown the volume yourself.
-
-Default root master: it chowns its temp directories and switches the workers to `angie`, so it
-needs `CHOWN`, `SETUID` and `SETGID`, and nothing else:
-
-```yaml
-services:
-  angie:
-    image: lotuswebagency/angie:latest
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN, SETUID, SETGID]
-    security_opt: ["no-new-privileges:true"]
-    tmpfs:
-      - /run
-      - /var/cache/angie
-```
-
-`ANGIE_DROP_MASTER=true` needs the same three capabilities to hand over the log pipes and drop
-privileges, and holds none afterwards; make `/var/cache/angie` writable for the user
-(`/var/cache/angie:uid=100,gid=101`). The watchdogs below start as root without `KILL`, so with
-this setup they signal the master through `setpriv` as `$ANGIE_USER`; no `cap_add: [KILL]` is needed. Running as `user: "100:101"` needs no capability at all, with
-`/run:uid=100,gid=101` and `/var/cache/angie:uid=100,gid=101`. Without a capability the master
-cannot do its part and Angie exits at startup.
+Upgrading: a client's `X-Forwarded-For` and `X-Real-IP` are no longer passed through. If your
+`http.d` sets either with `proxy_set_header` outside a `server` block, remove it, or upstreams get
+two.
 
 ## Environment
 
@@ -354,9 +303,10 @@ cannot do its part and Angie exits at startup.
 `HEALTHCHECK` is built in and checks:
 
 1. the master process is alive (`/run/angie.pid`);
-2. the workers answer on `/run/angie-health.sock`, a unix-socket listener in the shipped
-   `angie.conf`, so frozen workers turn the container unhealthy (skipped when your own config has
-   no such listener);
+2. the workers answer on `/run/angie-health.sock`, so frozen workers turn the container
+   unhealthy. The entrypoint writes that listener to `/run/angie-health.conf`, which the shipped
+   `angie.conf` includes; the check is skipped with your own `angie.conf` (unless it includes the
+   file) or your own `entrypoint`;
 3. when `$FILE_FOR_GROUP` is mounted, that the socket still **accepts a
    connection**.
 
@@ -412,7 +362,12 @@ master refuses to start.
 
 A change that did not load is retried after 1, 2, 4 and so on up to 32 intervals, so a cause
 outside the watched tree (a name that did not resolve, a certificate not yet written) clears by
-itself. While the Docker socket is dead the reload waits: it would drop the discovered upstreams.
+itself. It counts as loaded only once the master has started new workers, so a reload the master
+rejects (a port already taken) is retried too.
+
+While the Docker socket is missing, refuses connections or does not answer within
+`ANGIE_SOCKET_TIMEOUT`, the reload waits, with a warning at once and every 32 checks: it would drop
+the discovered upstreams. A socket the watchdog has no permission to open does not hold it.
 
 Contents are hashed, not mtimes — an `rsync -a` deploy preserves mtimes.
 
@@ -427,7 +382,7 @@ services:
       FILE_FOR_GROUP: /host/run/docker.sock
     volumes:
       - /var/run:/host/run:ro          # see "Docker socket access"; leave out without discovery
-      - ./http.d:/etc/angie/http.d:ro  # replaces the catch-all: copy examples/http.d/default.conf into it
+      - ./http.d:/etc/angie/http.d:ro  # hides the catch-all: copy examples/http.d/default.conf in, then add [::] listens
       - ./certs:/etc/angie/certs:ro
       - angie-acme:/var/lib/angie/acme # ACME account key and certificates
 volumes:
@@ -495,7 +450,7 @@ refused), the workers' access to a real unix socket in each documented setup, th
 variants, `ANGIE_DROP_MASTER`, the three read-only runs with `--cap-drop ALL`, both watchdogs
 (a config change reloads in the hardened drop-master setup, a bad config is refused and retried, a
 dead socket holds the reload and stops the container), and the sample vhosts in `examples/`
-(`docker_endpoint` discovery through a filtering socket proxy, an HTTP/3 request, ACME config
+(`docker_endpoint` discovery through the filtering socket proxy above, IPv6, HTTP/3, ACME config
 load; this needs the Docker socket on the test host). The kit's ELF audit (`kit/elf-audit.sh`) and microarchitecture gate
 (`kit/uarch.sh`: a `-v3` image must refuse an emulated Nehalem CPU, a baseline image must run)
 are separate CI steps, not part of `tests.sh`. `TESTS=smoke` runs the subset that CI repeats for
@@ -545,7 +500,7 @@ What differs:
 | Size | ~123 MB unpacked | ~42 MB unpacked |
 | Tags | `1.12.7`, `1.12`, `latest` | the same, plus `-v3` |
 | Signature | `vdementev/docker-workflows`, `vdementev/angie-docker` | `LotusWebAgency/docker-images-workflows`, `LotusWebAgency/docker-images-angie` |
-| `X-Forwarded-For` sent upstream | whatever the client sent | the connecting address (see [Client addresses](#client-addresses)) |
+| `X-Forwarded-For`, `X-Real-IP` sent upstream | whatever the client sent | the connecting address (see [Client addresses](#client-addresses)) |
 | `worker_connections` | 65536 | 8192 |
 
 Things to check on the way over:

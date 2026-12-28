@@ -268,6 +268,94 @@ Upgrading: a client's `X-Forwarded-For` and `X-Real-IP` are no longer passed thr
 `http.d` sets either with `proxy_set_header` outside a `server` block, remove it, or upstreams get
 two.
 
+### worker_processes
+
+Angie's `auto` counts *host* CPUs and knows nothing about the container's
+cgroup quota, so a `cpus: 2` container on a 16-core host starts 16 workers
+to fight over two cores' worth of runtime. `ANGIE_WORKER_PROCESSES` picks
+the value instead:
+
+| Value | Result |
+|---|---|
+| `auto` (default) | Angie's own `auto` — one worker per host CPU. Unchanged behavior. |
+| `cgroup` | Derived from this container's CPU limit: the cgroup (v2 or v1) quota rounded to the nearest whole CPU, capped by the affinity mask so `--cpuset-cpus` counts too. Unlimited falls back to `nproc`. |
+| `<n>` | Literally that many. |
+
+```yaml
+services:
+  angie:
+    image: lotuswebagency/angie:latest
+    cpus: 2
+    environment:
+      ANGIE_WORKER_PROCESSES: cgroup   # -> worker_processes 2;
+```
+
+Anything that isn't `auto`, `cgroup` or a positive integer warns and falls
+back to `auto`.
+
+The entrypoint writes the directive to
+`/etc/angie/main.d/worker_processes.conf` on every start (only when the
+value actually changes, so the config watchdog doesn't see it as a deploy),
+and the shipped `angie.conf` pulls it in with
+`include /etc/angie/main.d/*.conf;`. Two consequences:
+
+- **Mount your own `angie.conf` and the variable does nothing** — you own
+  the directive at that point.
+- `main.d/` is a general main-level drop-in dir, which is where the
+  `load_module` lines for the bundled modules can live now instead of
+  forcing you to replace `angie.conf` wholesale.
+
+If `/etc/angie` is mounted read-only the write fails, the entrypoint says
+so loudly, and the baked `worker_processes auto;` stays in effect.
+
+## Hardening
+
+- Angie, the three modules and the Wolfi base are pinned in the `Dockerfile`: the source
+  tarballs by sha256, the base by digest. The Angie tarball's signature was checked against
+  the signing key published at [angie.software](https://angie.software/keys/angie-signing.gpg).
+- Compiled with the family kit's flags; `kit/elf-audit.sh` fails the build on a missing PIE,
+  RELRO, BIND_NOW, NX or CET, on an RPATH, and on setuid/setgid files.
+- Every setuid/setgid bit is stripped, and the busybox applets with no job in a proxy
+  (network, login, namespace, privilege) are removed.
+- `apk upgrade` at build time, no apk cache, no debug binary or modules, no docs.
+- `server_tokens off`, TLS 1.1 and older not offered, slowloris timeouts on the client
+  side (`client_header_timeout` / `client_body_timeout` 15s).
+- `ANGIE_DROP_MASTER=true` drops all inheritable capabilities and sets
+  `no_new_privs` on the master.
+
+### Read-only root filesystem, no capabilities
+
+`tests.sh` runs three variants, all with `--read-only --cap-drop ALL`. The writable paths are
+tmpfs: `/run` (pid, lock and healthcheck listener files) and `/var/cache/angie` (temp and cache directories), plus
+`/var/lib/angie/acme` if you use the built-in ACME client (better a volume, to keep the account
+and certificates). The directory ships owned by `angie` (0700), so a new named volume works for
+every mode, `user: "100:101"` included. A tmpfs or an existing volume is root-owned: with the
+default root master that is fine, with `ANGIE_DROP_MASTER=true` the entrypoint chowns it, and with
+`user: "100:101"` use `tmpfs: /var/lib/angie/acme:uid=100,gid=101` or chown the volume yourself.
+
+Default root master: it chowns its temp directories and switches the workers to `angie`, so it
+needs `CHOWN`, `SETUID` and `SETGID`, and nothing else:
+
+```yaml
+services:
+  angie:
+    image: lotuswebagency/angie:latest
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /run
+      - /var/cache/angie
+```
+
+`ANGIE_DROP_MASTER=true` needs the same three capabilities to hand over the log pipes and drop
+privileges, and holds none afterwards; make `/var/cache/angie` writable for the user
+(`/var/cache/angie:uid=100,gid=101`). The watchdogs below start as root without `KILL`, so with
+this setup they signal the master through `setpriv` as `$ANGIE_USER`; no `cap_add: [KILL]` is needed. Running as `user: "100:101"` needs no capability at all, with
+`/run:uid=100,gid=101` and `/var/cache/angie:uid=100,gid=101`. Without a capability the master
+cannot do its part and Angie exits at startup.
+
 ## Environment
 
 | Variable             | Default                  | Purpose                                                                  |

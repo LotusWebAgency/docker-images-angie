@@ -32,7 +32,7 @@ services:
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes:
       - /var/run:/host/run:ro          # for discovery; leave out without it
-      - ./http.d:/etc/angie/http.d:ro
+      - ./http.d:/etc/angie/http.d:ro  # replaces the catch-all: copy examples/http.d/default.conf into it
       - ./certs:/etc/angie/certs:ro
       - angie-acme:/var/lib/angie/acme # ACME account key and certificates
     environment:

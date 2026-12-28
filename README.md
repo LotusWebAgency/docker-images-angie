@@ -427,7 +427,7 @@ services:
       FILE_FOR_GROUP: /host/run/docker.sock
     volumes:
       - /var/run:/host/run:ro          # see "Docker socket access"; leave out without discovery
-      - ./http.d:/etc/angie/http.d:ro
+      - ./http.d:/etc/angie/http.d:ro  # replaces the catch-all: copy examples/http.d/default.conf into it
       - ./certs:/etc/angie/certs:ro
       - angie-acme:/var/lib/angie/acme # ACME account key and certificates
 volumes:

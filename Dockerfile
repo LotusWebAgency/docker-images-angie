@@ -18,13 +18,13 @@
 # The family Wolfi base (kit/wolfi-base.digest). Refreshed by hand in release passes; CI verifies
 # its Chainguard signature before building on it. `apk upgrade` below still refreshes packages on
 # every rebuild.
-ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
+ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:dc17cfca41dcfd5aad6efab3e3c74708112ceef2f53f08fb09c9e5db8cb55127
 
 # Sources compiled here. Each sha256 is of the tarball at the URL below; update both in one commit.
 # Angie: https://download.angie.software/files/ (the .asc signature was verified with the signing key
 # at https://angie.software/keys/angie-signing.gpg, sha256 06ef4d35...3ebfe7).
-ARG ANGIE_VERSION=1.12.7
-ARG ANGIE_SHA256=5c426bda97d206aa98a94a1fae100d4e78f132a9675719226c84651d163f3ea3
+ARG ANGIE_VERSION=1.12.8
+ARG ANGIE_SHA256=bc20cd6dcb0c30a72b25e98161bc4d9680a1ddb4db224c0d3062eb008428c6cc
 # ngx_brotli has no release since 1.0.0rc; this is its current master. patches/ngx_brotli-ranges.patch
 # fixes the Range handling of .br siblings and of a 416 response.
 ARG NGX_BROTLI_COMMIT=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
@@ -32,9 +32,9 @@ ARG NGX_BROTLI_SHA256=27a4352dae4ba4922f9f013f3f0d02359aceeef2701872efa42849c3ba
 # zstd-nginx-module 0.1.1, the latest tag.
 ARG ZSTD_MODULE_VERSION=0.1.1
 ARG ZSTD_MODULE_SHA256=707d534f8ca4263ff043066db15eac284632aea875f9fe98c96cea9529e15f41
-# ngx_cache_purge 4.0.4, the latest tag of the maintained fork (nginx-modules/ngx_cache_purge).
-ARG CACHE_PURGE_VERSION=4.0.4
-ARG CACHE_PURGE_SHA256=b2981d15dfd4c819d2b3eb817103265d44005c1c3008c3a76b40e34a66ed0559
+# ngx_cache_purge 4.0.5, the latest tag of the maintained fork (nginx-modules/ngx_cache_purge).
+ARG CACHE_PURGE_VERSION=4.0.5
+ARG CACHE_PURGE_SHA256=ee08c4bd98c1c677514b34eff0d707f9e11d145a4e1a8f49289af2f20ace6df6
 # baseline or v3 (x86-64-v3 / armv9-a); CI passes it per matrix leg.
 ARG UARCH=baseline
 

@@ -13,9 +13,9 @@ and an entrypoint aligns the worker user with the mounted `/var/run/docker.sock`
 | Tag | Contents |
 |---|---|
 | `latest` | The newest build: every merge to `main`, plus a weekly rebuild for package updates. |
-| `1.12.7` | The exact Angie version inside the image. |
+| `1.12.8` | The exact Angie version inside the image. |
 | `1.12` | The newest patch of that Angie minor. |
-| `latest-v3`, `1.12.7-v3`, `1.12-v3` | The same builds compiled for x86-64-v3 (amd64) or armv9-a (arm64). Newer CPUs only; amd64 refuses to start with exit code 127 on an older one. |
+| `latest-v3`, `1.12.8-v3`, `1.12-v3` | The same builds compiled for x86-64-v3 (amd64) or armv9-a (arm64). Newer CPUs only; amd64 refuses to start with exit code 127 on an older one. |
 
 Version tags are read out of the image *after* it is built and tested, so a tag
 can never claim a version the image does not run.

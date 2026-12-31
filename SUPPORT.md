@@ -8,9 +8,9 @@ Platforms: `linux/amd64`, `linux/arm64`. Usage and configuration are in [README.
 | Tag | Contents |
 |---|---|
 | `latest` | The newest build. Moves on every merge to `main` and on the weekly rebuild. |
-| `1.12.7` | The exact Angie version inside the image. Republished in place (new digest, same tag) while that version is current. |
+| `1.12.8` | The exact Angie version inside the image. Republished in place (new digest, same tag) while that version is current. |
 | `1.12` | The newest patch release of that Angie minor. |
-| `latest-v3`, `1.12.7-v3`, `1.12-v3` | The same builds compiled for x86-64-v3 (amd64) or armv9-a (arm64). Newer CPUs only; see the [README](README.md#tags). |
+| `latest-v3`, `1.12.8-v3`, `1.12-v3` | The same builds compiled for x86-64-v3 (amd64) or armv9-a (arm64). Newer CPUs only; see the [README](README.md#tags). |
 
 Version tags are read out of the image after it is built and tested, so a tag
 can never claim a version the image does not actually run.

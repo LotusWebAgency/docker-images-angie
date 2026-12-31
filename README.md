@@ -18,9 +18,9 @@ drop your vhosts into `/etc/angie/http.d/` and mount your certs.
 | Tag | Contents |
 |---|---|
 | `latest` | The newest build. |
-| `1.12.7` | The exact Angie version inside the image. |
+| `1.12.8` | The exact Angie version inside the image. |
 | `1.12` | The newest patch of that Angie minor. |
-| `latest-v3`, `1.12.7-v3`, `1.12-v3` | The same builds compiled for x86-64-v3 (amd64) or armv9-a (arm64). |
+| `latest-v3`, `1.12.8-v3`, `1.12-v3` | The same builds compiled for x86-64-v3 (amd64) or armv9-a (arm64). |
 
 Version tags are read out of the image *after* it is built and tested, so a tag
 can never claim a version the image does not run. Lifecycle and pinning:
@@ -583,10 +583,10 @@ What differs:
 | OpenSSL | 3.5 | 4.0 |
 | User | `angie` 999:999 | `angie` 100:101, as in the official `docker.angie.software/angie` image |
 | Binary | `/usr/sbin/angie` | `/usr/bin/angie` (Wolfi merges `/usr/sbin`); `/usr/sbin/angie` and `PATH` still work |
-| Modules | vendor packages | built from source: ngx_brotli (master, plus a Range patch), zstd-nginx-module 0.1.1, ngx_cache_purge 4.0.4; same five files, same directory |
+| Modules | vendor packages | built from source: ngx_brotli (master, plus a Range patch), zstd-nginx-module 0.1.1, ngx_cache_purge 4.0.5; same five files, same directory |
 | Tools in the image | bash, coreutils, `getent`, `groupadd`, `usermod`, apt | busybox only; no bash, apt or `getent` |
 | Size | ~123 MB unpacked | ~42 MB unpacked |
-| Tags | `1.12.7`, `1.12`, `latest` | the same, plus `-v3` |
+| Tags | `1.12.8`, `1.12`, `latest` | the same, plus `-v3` |
 | Signature | `vdementev/docker-workflows`, `vdementev/angie-docker` | `LotusWebAgency/docker-images-workflows`, `LotusWebAgency/docker-images-angie` |
 | `X-Forwarded-For`, `X-Real-IP` sent upstream | whatever the client sent | the connecting address (see [Client addresses](#client-addresses)) |
 | `worker_connections` | 65536 | 8192 |
